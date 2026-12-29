@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Raising `RetryJob` in a batch processor no longer deletes the messages. They are now returned to the queue, with the custom backoff policy if there is one.
+
 ## [0.7.3] - 2026-10-03
 
 ### Fixed

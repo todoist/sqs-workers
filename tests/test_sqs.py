@@ -22,7 +22,7 @@ from sqs_workers import (
 from sqs_workers.codecs import JSONCodec, PickleCodec, PickleCompatCodec
 from sqs_workers.deadletter_queue import DeadLetterQueue
 from sqs_workers.memory_sqs import MemorySession
-from sqs_workers.processors import Processor, RetryJob
+from sqs_workers.processors import ProcessingResult, Processor, RetryJob
 from sqs_workers.queue import JobQueue, RawQueue
 
 worker_results: dict[str, str | None] = {"say_hello": None}
@@ -667,6 +667,58 @@ def test_retry_job_with_custom_backoff(sqs, queue_name):
     # So we just verify the first batch failed as expected
     if not isinstance(sqs.session, MemorySession):
         assert result.succeeded_count() == 0
+
+
+def test_retry_job_in_batch_keeps_messages(sqs, queue_name):
+    """Test that RetryJob in a batch processor returns the messages to the queue."""
+    queue = sqs.queue(
+        queue_name,
+        batching_policy=batching.BatchMessages(batch_size=5),
+        backoff_policy=IMMEDIATE_RETURN,
+    )
+
+    def retry_batch(messages):
+        raise RetryJob()
+
+    task = queue.connect_processor("retry_test", retry_batch)
+    for i in range(3):
+        task.delay(username=f"Homer_{i}")
+
+    result = queue.process_batch(wait_seconds=0)
+    assert result.failed_count() == 3
+    assert result.succeeded_count() == 0
+
+    # The messages are still in the queue, so a working processor gets them
+    queue.connect_processor("retry_test", batch_say_hello)
+    result = queue.process_batch(wait_seconds=0)
+    assert result.succeeded_count() == 3
+    assert len(batch_results) == 3
+
+
+@pytest.mark.parametrize("retry_job_first", [True, False])
+def test_retry_job_in_mixed_batch_uses_custom_backoff(sqs, queue_name, retry_job_first):
+    """Test that a custom backoff applies when other jobs share the batch."""
+    queue = sqs.queue(queue_name, batching_policy=batching.BatchMessages(batch_size=5))
+    backoff_policy = ExponentialBackoff(5, max_visbility_timeout=10)
+
+    def retry_batch(messages):
+        raise RetryJob(backoff_policy=backoff_policy)
+
+    def fail_batch(messages):
+        raise Exception("Batch exception")
+
+    queue.connect_processor("retry_test", retry_batch)
+    queue.connect_processor("fail_test", fail_batch)
+    queue.connect_processor("batch_say_hello", batch_say_hello)
+
+    job_names = ["retry_test", "fail_test", "batch_say_hello"]
+    if not retry_job_first:
+        job_names.reverse()
+    for job_name in job_names:
+        queue.add_job(job_name, username="Homer")
+
+    result = queue.process_messages(queue.get_raw_messages(wait_seconds=0))
+    assert result == ProcessingResult(success=False, backoff_policy=backoff_policy)
 
 
 def test_retry_job_logs_at_info_level(sqs, queue_name, caplog):

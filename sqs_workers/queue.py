@@ -690,18 +690,28 @@ class JobQueue(GenericQueue):
             job_name = get_job_name(message)
             messages_by_job_name[job_name].append(message)
 
-        results = []
+        failures: list[bool | ProcessingResult] = []
 
         for job_name, grouped_messages in messages_by_job_name.items():
             processor = self.get_processor(job_name)  # type: ignore[arg-type]
             if processor:
                 result = processor.process_messages(grouped_messages)
-                results.append(result)
             else:
                 result = self.process_message_fallback(job_name)  # type: ignore[arg-type]
-                results.append(result)
 
-        return all(results)
+            # A ProcessingResult is always truthy, so check its success flag.
+            success = result.success if isinstance(result, ProcessingResult) else result
+            if not success:
+                failures.append(result)
+
+        if not failures:
+            return True
+
+        # The whole batch shares one backoff, so an explicit one wins over the default.
+        for failure in failures:
+            if isinstance(failure, ProcessingResult) and failure.backoff_policy:
+                return failure
+        return False
 
     def process_message_fallback(self, job_name: str) -> Literal[False]:
         # Note: we don't set exc_info=True, since source of the error is almost
